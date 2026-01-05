@@ -43,25 +43,17 @@ module OpenAI.V1.Responses
     ) where
 
 import Data.Aeson (Object)
-import qualified Data.Aeson as Aeson
+import Data.List (partition)
 import OpenAI.Prelude hiding (Input(..))
--- no TH; inline JSON instances for payloads
 import OpenAI.V1.AutoOr (AutoOr(..))
 import OpenAI.V1.ListOf (ListOf)
 import OpenAI.V1.Models (Model)
-import qualified Data.Aeson.Key as Key
+import OpenAI.V1.Tool (Tool, ToolChoice(..))
+
+import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Vector as Vector
-import OpenAI.V1.Tool
-    ( Tool
-    , ToolChoice
-    , toolChoiceAutoText
-    , toolChoiceNoneText
-    , toolChoiceRequiredText
-    , toolChoiceToResponsesValue
-    , toolToResponsesValue
-    , unflattenToolValue
-    )
+import qualified Data.HashSet as HashSet
 
 -- | Status constants for function call outputs
 statusIncomplete, statusCompleted :: Text
@@ -232,50 +224,6 @@ instance FromJSON InputItem where
 
 instance ToJSON InputItem where
     toJSON = genericToJSON inputItemOptions
-
-keyTools :: Key.Key
-keyTools = Key.fromText "tools"
-
-keyToolChoice :: Key.Key
-keyToolChoice = Key.fromText "tool_choice"
-
-flattenResponseToolFields
-    :: Maybe (Vector Tool)
-    -> Maybe ToolChoice
-    -> KeyMap.KeyMap Value
-    -> KeyMap.KeyMap Value
-flattenResponseToolFields mTools mChoice o =
-    let oWithTools = case mTools of
-            Nothing -> o
-            Just ts -> KeyMap.insert keyTools (Aeson.Array (Vector.map toolToResponsesValue ts)) o
-        oWithChoice = case mChoice of
-            Nothing -> oWithTools
-            Just choice -> KeyMap.insert keyToolChoice (toolChoiceToResponsesValue choice) oWithTools
-    in oWithChoice
-
-unflattenResponseToolFields :: KeyMap.KeyMap Value -> KeyMap.KeyMap Value
-unflattenResponseToolFields = adjustChoice . adjustTools
-  where
-    adjustTools = adjustKey keyTools (mapArrayValues unflattenToolValue)
-    adjustChoice = adjustKey keyToolChoice unflattenChoice
-
-    unflattenChoice (String s)
-        | s `elem` ([toolChoiceNoneText, toolChoiceAutoText, toolChoiceRequiredText] :: [Text]) = String s
-    unflattenChoice other = unflattenToolValue other
-
-mapArrayValues :: (Value -> Value) -> Value -> Value
-mapArrayValues f (Aeson.Array arr) = Aeson.Array (Vector.map f arr)
-mapArrayValues _ other = other
-
-adjustKey
-    :: Key.Key
-    -> (Value -> Value)
-    -> KeyMap.KeyMap Value
-    -> KeyMap.KeyMap Value
-adjustKey key f obj =
-    case KeyMap.lookup key obj of
-        Nothing -> obj
-        Just v -> KeyMap.insert key (f v) obj
 
 -- | Output content from the model
 data OutputContent
@@ -819,6 +767,60 @@ data OutputTokensDetails = OutputTokensDetails
     } deriving stock (Generic, Show)
       deriving anyclass (FromJSON, ToJSON)
 
+flattenResponseToolFields :: KeyMap.KeyMap Value -> KeyMap.KeyMap Value
+flattenResponseToolFields =
+      adjustKey "tools" (mapArrayValues flattenToolValue)
+    . adjustKey "tool_choice" flattenChoice
+  where
+    flattenChoice "none" = "none"
+    flattenChoice "auto" = "auto"
+    flattenChoice "required" = "required"
+    flattenChoice tool = flattenToolValue tool
+
+    flattenToolValue (Aeson.Object object)
+        | Just (Aeson.Object fnFields) <- KeyMap.lookup "function" object =
+            Aeson.Object (KeyMap.delete "function" object <> fnFields)
+    flattenToolValue value = value
+
+unflattenResponseToolFields :: KeyMap.KeyMap Value -> KeyMap.KeyMap Value
+unflattenResponseToolFields =
+      adjustKey "tools" (mapArrayValues unflattenToolValue)
+    . adjustKey "tool_choice" unflattenChoice
+  where
+    unflattenChoice "none" = "none"
+    unflattenChoice "auto" = "auto"
+    unflattenChoice "required" = "required"
+    unflattenChoice other = unflattenToolValue other
+
+    unflattenToolValue (Aeson.Object o)
+        | Just (String "function") <- KeyMap.lookup "type" o
+        , not (KeyMap.member "function" o) =
+            Aeson.Object (KeyMap.insert "function" (Aeson.Object fnFields) rest)
+      where
+        fnFields = KeyMap.fromList fnPairs
+
+        rest = KeyMap.fromList restPairs
+
+        isFunctionField key =
+            HashSet.member key ["description", "name", "parameters", "strict"]
+
+        (fnPairs, restPairs) = partition (isFunctionField . fst) (KeyMap.toList o)
+    unflattenToolValue value = value
+
+mapArrayValues :: (Value -> Value) -> Value -> Value
+mapArrayValues f (Aeson.Array arr) = Aeson.Array (Vector.map f arr)
+mapArrayValues _ other = other
+
+adjustKey
+    :: KeyMap.Key
+    -> (value -> value)
+    -> KeyMap.KeyMap value
+    -> KeyMap.KeyMap value
+adjustKey key f obj =
+    case KeyMap.lookup key obj of
+        Nothing -> obj
+        Just v -> KeyMap.insert key (f v) obj
+
 -- | Response object
 data ResponseObject = ResponseObject
     { id :: Text
@@ -851,12 +853,10 @@ instance FromJSON ResponseObject where
     parseJSON other = genericParseJSON aesonOptions other
 
 instance ToJSON ResponseObject where
-    toJSON response@ResponseObject{ tools = mTools, tool_choice = mChoice } =
+    toJSON response =
         case genericToJSON aesonOptions response of
-            Aeson.Object o ->
-                Aeson.Object
-                    (flattenResponseToolFields mTools mChoice o)
-            other -> other
+            Aeson.Object o -> Aeson.Object (flattenResponseToolFields o)
+            other          -> other
 
 -- | Request body for \/v1/responses
 data CreateResponse = CreateResponse
@@ -883,12 +883,10 @@ instance FromJSON CreateResponse where
     parseJSON other = genericParseJSON aesonOptions other
 
 instance ToJSON CreateResponse where
-    toJSON request@CreateResponse{ tools = mTools, tool_choice = mChoice } =
+    toJSON request =
         case genericToJSON aesonOptions request of
-            Aeson.Object o ->
-                Aeson.Object
-                    (flattenResponseToolFields mTools mChoice o)
-            other -> other
+            Aeson.Object o -> Aeson.Object (flattenResponseToolFields o)
+            other          -> other
 
 -- | Default CreateResponse
 _CreateResponse :: CreateResponse
